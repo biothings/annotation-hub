@@ -60,11 +60,18 @@ class NameResUploader(BaseSourceUploader):
 
     @classmethod
     def get_mapping(cls) -> dict:
+        whole_name = {
+            "type": "keyword",
+            "normalizer": "keyword_lowercase_normalizer",
+            "doc_values": False,
+            # Keep whole names within Lucene's 32,766-byte term limit.
+            "ignore_above": 8191,
+        }
         mapping = {
             "curie": {"type": "keyword"},
-            "names": {"type": "text"},
+            "names": {"type": "text", "fields": {"keyword": whole_name.copy()}},
             "biolink_types": {"type": "keyword"},
-            "preferred_name": {"type": "text"},
+            "preferred_name": {"type": "text", "fields": {"keyword": whole_name.copy()}},
             "shortest_name_length": {"type": "integer"},
             "clique_identifier_count": {"type": "integer"},
             "taxa": {"normalizer": "keyword_lowercase_normalizer", "type": "keyword"},
