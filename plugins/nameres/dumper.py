@@ -8,7 +8,6 @@ import time
 from functools import partial
 from pathlib import Path
 from typing import override, Union
-from urllib.parse import urlparse
 
 from biothings import config
 from biothings.hub.dataload.dumper import DumperException, LastModifiedHTTPDumper
@@ -16,16 +15,22 @@ from biothings.utils.manager import JobManager
 from requests import exceptions as requests_exceptions
 
 
+from .release import NameResReleaseError, parse_version_marker, release_date, validate_release
 from .static import (
-    BASE_URL,
+    BABEL_OUTPUT_ROOT,
     SYNONYM_BIG_FILE_COLLECTION,
     SYNONYM_FILE_COLLECTION,
+    VERSION_URL,
 )
 
 logger = config.logger
 
 
 class _RetryableRangeDownloadError(Exception):
+    pass
+
+
+class _RetryableReleaseMarkerError(Exception):
     pass
 
 
@@ -44,6 +49,12 @@ class NameResDumper(LastModifiedHTTPDumper):
 
     ARCHIVE = False
     SCHEDULE = None
+
+    SOURCE_ROOT_URL = BABEL_OUTPUT_ROOT
+    VERSION_URL = VERSION_URL
+    VERSION_REQUEST_TIMEOUT = 30
+    VERSION_REQUEST_MAX_ATTEMPTS = 4
+    VERSION_REQUEST_BACKOFF_SECONDS = 2
 
     MAX_PARALLEL_NORMAL_FILES = 4
     MAX_PARALLEL_LARGE_FILES = 2
@@ -66,13 +77,27 @@ class NameResDumper(LastModifiedHTTPDumper):
         self.to_dump_large = []
 
     def create_todump_list(self, force: bool = False) -> None:
+        self.to_dump = []
+        self.to_dump_large = []
+        self.release = None
         self.set_release()
-        local_datafolder = Path(self.current_data_folder)
+        # The SDK also sets force after a failure. A completed local copy can
+        # survive a failed version lookup, so preserve the operator's intent.
+        if not getattr(self, "_explicit_force", force) and self._release_is_complete():
+            self.logger.info("NameRes release %s is already current", self.release)
+            if self.src_doc.get("download", {}).get("status") != "success" and not getattr(
+                self, "_check_only", False
+            ):
+                self.register_status("success")
+            return
+
+        release_url = f"{self.SOURCE_ROOT_URL}/{self.release}"
+        local_datafolder = Path(self.new_data_folder)
 
         for synonym_file in file_collections["synonym"]:
             self.to_dump.append(
                 {
-                    "remote": f"{BASE_URL}/synonyms/{synonym_file}",
+                    "remote": f"{release_url}/synonyms/{synonym_file}",
                     "local": str(local_datafolder.joinpath(synonym_file)),
                 }
             )
@@ -80,11 +105,73 @@ class NameResDumper(LastModifiedHTTPDumper):
         for synonym_file, file_partitions in file_collections["synonym-large"].items():
             self.to_dump_large.append(
                 {
-                    "remoteurl": f"{BASE_URL}/synonyms/{synonym_file}",
+                    "remoteurl": f"{release_url}/synonyms/{synonym_file}",
                     "localfile": str(local_datafolder.joinpath(synonym_file)),
                     "num_partitions": file_partitions,
                 }
             )
+
+    async def dump(self, steps=None, force=False, job_manager=None, **kwargs):
+        self._explicit_force = force
+        self._check_only = kwargs.get("check_only", False)
+        try:
+            return await super().dump(
+                steps=steps, force=force, job_manager=job_manager, **kwargs
+            )
+        finally:
+            del self._explicit_force
+            del self._check_only
+
+    def register_status(self, status, *args, **kwargs):
+        # Keep the completed copy separate from the SDK's latest attempt record.
+        # The SDK saves this with download.status before starting any writes.
+        if status == "downloading":
+            kwargs["completed_download"] = {
+                **self.src_doc.get("completed_download", {}),
+                "complete": False,
+            }
+        elif status == "success":
+            kwargs["completed_download"] = {
+                "release": validate_release(self.release or self.current_release),
+                "data_folder": self.current_data_folder,
+                "files": self._local_inventory(Path(self.current_data_folder)),
+                "complete": True,
+            }
+        return super().register_status(status, *args, **kwargs)
+
+    def _release_is_complete(self) -> bool:
+        completed = self.src_doc.get("completed_download", {})
+        if (
+            not self.current_data_folder
+            or completed.get("complete") is not True
+            or completed.get("release") != self.release
+            or completed.get("data_folder") != self.current_data_folder
+        ):
+            return False
+        try:
+            return completed.get("files") == self._local_inventory(
+                Path(self.current_data_folder)
+            )
+        except DumperException:
+            return False
+
+    @staticmethod
+    def _local_inventory(data_directory: Path) -> list[dict]:
+        """Describe the retained text files without needing the deleted archives."""
+        files = []
+        for archive_name in (*SYNONYM_FILE_COLLECTION, *SYNONYM_BIG_FILE_COLLECTION):
+            path = data_directory / Path(archive_name).stem
+            try:
+                if not path.is_file() or (data_directory / archive_name).exists():
+                    raise OSError("missing text file or remaining gzip archive")
+                size = path.stat().st_size
+                # Babel intentionally publishes an empty Publication synonym file.
+                if size == 0 and path.name != "Publication.txt":
+                    raise OSError("empty synonym file")
+            except OSError as exc:
+                raise DumperException(f"Incomplete NameRes output '{path}': {exc}") from exc
+            files.append({"name": path.name, "size": size})
+        return files
 
     @override
     async def do_dump(self, job_manager: JobManager = None):
@@ -474,20 +561,83 @@ class NameResDumper(LastModifiedHTTPDumper):
             chunk_path.unlink(missing_ok=True)
             Path(f"{chunk_path}.tmp").unlink(missing_ok=True)
 
+    def get_release(self) -> str:
+        """Read the official Babel release, retrying transient marker failures."""
+        for attempt in range(1, self.VERSION_REQUEST_MAX_ATTEMPTS + 1):
+            response = None
+            try:
+                response = self.client.get(
+                    self.VERSION_URL, timeout=self.VERSION_REQUEST_TIMEOUT
+                )
+                if response.status_code in self.RETRYABLE_HTTP_STATUS_CODES:
+                    raise _RetryableReleaseMarkerError(
+                        f"HTTP {response.status_code}: {response.reason}"
+                    )
+                if response.status_code >= 400:
+                    raise DumperException(
+                        f"Unable to read NameRes release marker '{self.VERSION_URL}' "
+                        f"(status: {response.status_code}, reason: {response.reason})"
+                    )
+                return parse_version_marker(response.text)
+            except (requests_exceptions.InvalidURL, requests_exceptions.SSLError) as exc:
+                raise DumperException(
+                    f"Unable to read NameRes release marker '{self.VERSION_URL}': {exc}"
+                ) from exc
+            except (
+                _RetryableReleaseMarkerError,
+                requests_exceptions.ChunkedEncodingError,
+                requests_exceptions.ConnectionError,
+                requests_exceptions.ContentDecodingError,
+                requests_exceptions.Timeout,
+            ) as exc:
+                retry_error = exc
+            except (NameResReleaseError, requests_exceptions.RequestException) as exc:
+                raise DumperException(
+                    f"Invalid or unreadable NameRes release marker "
+                    f"'{self.VERSION_URL}': {exc}"
+                ) from exc
+            finally:
+                if response is not None:
+                    response.close()
+
+            if attempt == self.VERSION_REQUEST_MAX_ATTEMPTS:
+                raise DumperException(
+                    f"Unable to read NameRes release marker '{self.VERSION_URL}' "
+                    f"after {attempt} attempts: {retry_error}"
+                ) from retry_error
+            delay = self.VERSION_REQUEST_BACKOFF_SECONDS * (2 ** (attempt - 1))
+            self.logger.warning(
+                "Retrying NameRes release marker in %s seconds after attempt %s/%s: %s",
+                delay,
+                attempt,
+                self.VERSION_REQUEST_MAX_ATTEMPTS,
+                retry_error,
+            )
+            time.sleep(delay)
+
+        raise AssertionError("NameRes release marker retry loop ended unexpectedly")
+
     def set_release(self) -> None:
-        """
-        Parses the BASE_URL to extract the data from the url pathing
-        """
-        parse_result = urlparse(BASE_URL)
-        self.release = parse_result.path.split("/")[-1]
+        candidate = self.get_release()
+        previous = self.src_doc.get("completed_download", {}).get("release")
+        if previous:
+            try:
+                previous_date = release_date(previous)
+            except NameResReleaseError:
+                previous_date = None
+            if previous_date is not None and release_date(candidate) < previous_date:
+                raise DumperException(
+                    f"Refusing to replace NameRes release {previous} with older release {candidate}"
+                )
+        self.release = candidate
 
     def post_dump(self, *args, **kwargs):
         """
         Post dump processing:
         - unzip all gzipped file
         """
-        # Force creation of the to_dump collection
-        self.create_todump_list(force=True)
+        # Retain the downloaded release; do not re-read latest during post-processing.
+        self.release = self.release or self.current_release
 
         def decompress_file(archive_file: Union[str, Path]) -> None:
             decompressed_file = archive_file.with_name(archive_file.stem)
@@ -515,3 +665,5 @@ class NameResDumper(LastModifiedHTTPDumper):
                 timeout=None,
                 return_when=concurrent.futures.ALL_COMPLETED,
             )
+            for future in thread_futures:
+                future.result()
