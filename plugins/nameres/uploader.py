@@ -5,7 +5,8 @@ from biothings import config
 from biothings.hub.dataload.uploader import BaseSourceUploader
 from biothings.utils.manager import JobManager
 
-from .static import BASE_URL
+from .release import validate_release
+from .static import BABEL_OUTPUT_ROOT, VERSION_URL
 from .worker import upload_process
 
 logger = config.logger
@@ -13,7 +14,16 @@ logger = config.logger
 
 class NameResUploader(BaseSourceUploader):
     name = "nameres"
-    __metadata__ = {"src_meta": {"url": BASE_URL}}
+    __metadata__ = {"src_meta": {"url": VERSION_URL}}
+
+    def generate_doc_src_master(self):
+        doc = copy.deepcopy(super().generate_doc_src_master())
+        release = self.src_doc.get("download", {}).get("release")
+        if release:
+            release = validate_release(release)
+            # NameResolutionAPI's status endpoint also reads the dated source URL.
+            doc.setdefault("src_meta", {})["url"] = f"{BABEL_OUTPUT_ROOT}/{release}/"
+        return doc
 
     async def update_data(self, batch_size: int, job_manager: JobManager = None):
         """

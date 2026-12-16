@@ -2,8 +2,8 @@
 Static defintions for urls and file locations
 """
 
-PRIOR_URL = []
-BASE_URL = "https://stars.renci.org/var/babel_outputs/2025sep1/"
+BABEL_OUTPUT_ROOT = "https://stars.renci.org/var/babel_outputs"
+VERSION_URL = f"{BABEL_OUTPUT_ROOT}/latest/VERSION.txt"
 
 
 SYNONYM_FILE_COLLECTION = [
